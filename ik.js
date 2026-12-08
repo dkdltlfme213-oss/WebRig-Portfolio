@@ -1,0 +1,18 @@
+import * as T from 'three';
+const pos=o=>o.getWorldPosition(new T.Vector3());
+const quat=o=>o.getWorldQuaternion(new T.Quaternion());
+const EPS=1e-7;
+export class IK {
+ constructor(data,rig){this.chains=[];this.skipped=[];for(const h of data.ikHandles){const names=h.ik.jointList;const ids=names.map(n=>{const matches=[...rig.nodes.values()].filter(v=>v.t.name===n||v.t.id===n);return matches.length===1?matches[0]:null});const role=ids[0]&&data.jointRoles[ids[0].t.id];if(!ids.every(Boolean)||!(role==='IK'||role==='SYS'&&/^(SYS_Spine[12]|SYS_Chest|SYS_Neck|SYS_Head)$/.test(ids[0].t.name)))continue;const handle=rig.nodes.get(h.id)?.o;const eff=[...rig.nodes.values()].find(v=>v.t.name===h.ik.endEffector&&v.t.parent===ids.at(-1).t.id)?.o;const joints=ids.map(v=>v.o);if(!handle||!eff||joints.length>2){this.skipped.push(h.id);continue;}const pv=data.graphConstraints.find(c=>c.type==='poleVectorConstraint'&&c.driven.includes(h.id));const pole=rig.nodes.get(pv?.targets[0])?.o;const points=[...joints,eff].map(pos);const lengths=points.slice(1).map((p,i)=>p.distanceTo(points[i]));if(lengths.some(l=>l<EPS)){this.skipped.push(h.id);continue;}const axes=joints.map((j,i)=>points[i+1].clone().sub(points[i]).normalize().applyQuaternion(quat(j).invert()));let bendSign=1;if(pole&&joints.length===2){const dir=points[2].clone().sub(points[0]).normalize();const project=v=>v.addScaledVector(dir,-v.dot(dir));const restBend=project(points[1].clone().sub(points[0]));const poleBend=project(pos(pole).sub(points[0]));if(restBend.lengthSq()>EPS&&poleBend.lengthSq()>EPS&&restBend.dot(poleBend)<0)bendSign=-1;}this.chains.push({bendSign,h,handle,eff,joints,pole,lengths,axes,base:joints.map(j=>j.quaternion.clone()),handleToJoint:quat(handle).invert().multiply(quat(joints[0])),offset:handle.worldToLocal(points.at(-1).clone())});}}
+ reset(){for(const c of this.chains)for(let i=0;i<c.joints.length;i++){c.joints[i].quaternion.copy(c.base[i]);c.joints[i].updateMatrix();}}
+ aim(j,axis,target){const d=target.clone().sub(pos(j));if(d.lengthSq()<EPS)return;const q=quat(j);const from=axis.clone().applyQuaternion(q).normalize();q.premultiply(new T.Quaternion().setFromUnitVectors(from,d.normalize()));if(j.parent)q.premultiply(quat(j.parent).invert());j.quaternion.copy(q);j.updateMatrix();j.updateWorldMatrix(true,true);}
+ solve(){for(const c of this.chains){const [a,b]=c.joints;const target=c.handle.localToWorld(c.offset.clone());if(!b){
+ // Use the calibrated handle orientation as the roll reference, then swing to the live target.
+ const direction=target.clone().sub(pos(a));if(direction.lengthSq()<EPS)continue;
+ const q=quat(c.handle).multiply(c.handleToJoint);
+ const from=c.axes[0].clone().applyQuaternion(q).normalize();
+ q.premultiply(new T.Quaternion().setFromUnitVectors(from,direction.normalize()));
+ if(a.parent)q.premultiply(quat(a.parent).invert());
+ a.quaternion.copy(q.normalize());a.updateMatrix();a.updateWorldMatrix(true,true);continue;
+ }const origin=pos(a),delta=target.clone().sub(origin),dist=delta.length();if(dist<EPS)continue;const dir=delta.normalize(),[l1,l2]=c.lengths;const d=T.MathUtils.clamp(dist,Math.abs(l1-l2)+EPS,l1+l2-EPS);const x=(l1*l1-l2*l2+d*d)/(2*d),height=Math.sqrt(Math.max(0,l1*l1-x*x));let bend=(c.pole?pos(c.pole):pos(b)).sub(origin);bend.addScaledVector(dir,-bend.dot(dir));if(c.pole)bend.multiplyScalar(c.bendSign);if(bend.lengthSq()<EPS){bend=pos(b).sub(origin);bend.addScaledVector(dir,-bend.dot(dir));}if(bend.lengthSq()<EPS){bend=new T.Vector3(Math.abs(dir.y)<.9?0:1,Math.abs(dir.y)<.9?1:0,0);bend.addScaledVector(dir,-bend.dot(dir));}const mid=origin.clone().addScaledVector(dir,x).addScaledVector(bend.normalize(),height);this.aim(a,c.axes[0],mid);this.aim(b,c.axes[1],origin.clone().addScaledVector(dir,d));}}
+}
